@@ -1,0 +1,9 @@
+[Unit]
+Description=Fill gaps in readings.csv 5 minutes after boot and every 6 hours
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+
+[Install]
+WantedBy=timers.target

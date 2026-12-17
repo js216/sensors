@@ -1,0 +1,22 @@
+[Unit]
+Description=SensorPush web charts
+
+[Service]
+WorkingDirectory=%h/projects/sensors/data
+ExecStart=%h/projects/sensors/build/sensorweb -f readings.csv -a air.csv -c co2.csv -n sensors.csv
+StandardOutput=append:%h/projects/sensors/data/sensorweb.log
+StandardError=inherit
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+SystemCallFilter=@system-service
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

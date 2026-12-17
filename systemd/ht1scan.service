@@ -1,0 +1,24 @@
+[Unit]
+Description=SensorPush HT1/HT.w logger
+
+[Service]
+WorkingDirectory=%h/projects/sensors/data
+ExecStart=%h/projects/sensors/build/ht1scan
+StandardOutput=append:%h/projects/sensors/data/readings.csv
+StandardError=append:%h/projects/sensors/data/ht1scan.log
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/projects/sensors/data
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+SystemCallFilter=@system-service
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

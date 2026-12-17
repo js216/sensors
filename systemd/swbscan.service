@@ -1,0 +1,24 @@
+[Unit]
+Description=SwitchBot Meter Pro CO2 logger
+
+[Service]
+WorkingDirectory=%h/projects/sensors/data
+ExecStart=%h/projects/sensors/build/swbscan -a B0:E9:FE:97:09:C4
+StandardOutput=append:%h/projects/sensors/data/co2.csv
+StandardError=append:%h/projects/sensors/data/swbscan.log
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/projects/sensors/data
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+SystemCallFilter=@system-service
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=SPS30 air-quality logger
+
+[Service]
+WorkingDirectory=%h/projects/sensors/data
+ExecStart=%h/projects/sensors/build/sps30log -d /dev/serial/by-id/usb-1a86_USB_Serial-if00-port0
+StandardOutput=append:%h/projects/sensors/data/air.csv
+StandardError=append:%h/projects/sensors/data/sps30log.log
+NoNewPrivileges=yes
+RestrictAddressFamilies=none
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/projects/sensors/data
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+SystemCallFilter=@system-service
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
