@@ -4,6 +4,8 @@ Logs room climate and air quality on a Linux machine and serves the history
 as a web page. Everything runs as an ordinary user: Bluetooth goes through
 bluetoothd over D-Bus, with passive scanning.
 
+![](screenshot.png)
+
 ## Sensors
 
 - **SensorPush HT1 and HT.w** (temperature, humidity): `ht1scan` logs their
