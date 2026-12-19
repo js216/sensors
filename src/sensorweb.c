@@ -765,11 +765,14 @@ struct view {
 
 /*
  * Points to plot. x is seconds from the view start (a bin's centre); a GAP
- * in t breaks the line. Band values are GAP where a bin had no readings.
+ * in t breaks the line. Band values are GAP where a bin had no readings. A
+ * point with `edge` set only carries the line to the side of the plot: it has
+ * no dot and scrubbing skips it.
  */
 static struct {
 	int n;
 	long x[MAX_POINTS];
+	char edge[MAX_POINTS];
 	int v[MAXSER][MAX_POINTS];
 	int lo[MAXSER][MAX_POINTS], hi[MAXSER][MAX_POINTS];
 } pts;
@@ -785,6 +788,7 @@ static void push(long x, const int *v, const struct agg *g)
 	int i = pts.n++, k;
 
 	pts.x[i] = x;
+	pts.edge[i] = 0;
 	for (k = 0; k < MAXSER; k++) {
 		pts.v[k][i] = v ? v[k] : GAP;
 		pts.lo[k][i] = g && g->cnt[k] ? g->min[k] : GAP;
@@ -850,9 +854,19 @@ static void build_bins(const struct sensor *s, const struct view *v)
 	}
 }
 
+static void push_edge(long x, int volt)
+{
+	int val[MAXSER] = { volt, GAP, GAP };
+
+	push(x, val, NULL);
+	pts.edge[pts.n - 1] = 1;
+}
+
 /*
- * Battery voltages in the view: single readings if v->width is 0, else the
- * average and range of each bin that has any.
+ * Battery voltages in the view. If v->width is 0, single readings, with the
+ * line running in from the reading before the view and on at the newest
+ * voltage to the view's end; else the average and range of each bin that
+ * has any.
  */
 static void build_volts(const struct sensor *s, const struct view *v)
 {
@@ -862,13 +876,19 @@ static void build_volts(const struct sensor *s, const struct view *v)
 
 	pts.n = 0;
 	memset(&a, 0, sizeof a);
-	for (i = 0; i < s->nvolts && pts.n < MAX_POINTS - 1; i++) {
+	for (i = 0; i < s->nvolts && pts.n < MAX_POINTS - 2; i++) {
 		int val[MAXSER] = { s->volts[i].v, GAP, GAP };
 		long x = (long)(s->volts[i].t - v->start), b;
 
 		if (x < 0 || x > v->span)
 			continue;
 		if (!v->width) {
+			if (!pts.n && i > 0) {
+				const struct volt *p = &s->volts[i - 1];
+				long x0 = (long)(p->t - v->start);
+
+				push_edge(0, p->v + (int)((val[0] - p->v) * -x0 / (x - x0)));
+			}
 			push(x, val, NULL);
 			continue;
 		}
@@ -886,6 +906,13 @@ static void build_volts(const struct sensor *s, const struct view *v)
 		int avg[MAXSER] = { avg_of(a.sum[0], (long)a.n), GAP, GAP };
 
 		push(bin * v->width + v->width / 2, avg, &a);
+	}
+	if (!v->width && s->nvolts) {
+		int newest = s->volts[s->nvolts - 1].v;
+
+		if (!pts.n)
+			push_edge(0, newest);
+		push_edge(v->span, newest);
 	}
 }
 
@@ -1108,7 +1135,7 @@ static void dots(FILE *o, const struct view *v, const int *val, const struct sca
 	int i;
 
 	for (i = 0; i < pts.n; i++)
-		if (val[i] != GAP)
+		if (val[i] != GAP && !pts.edge[i])
 			fprintf(o, "<circle class=\"dot\" cx=\"%ld\" cy=\"%ld\" r=\"3\"/>",
 			        plot_x(v, pts.x[i]), scale_y(sc, val[i]));
 }
@@ -1249,7 +1276,7 @@ static void data_attr(FILE *o, const char *name, const int *v)
 	for (i = 0; i < pts.n; i++) {
 		if (i)
 			fputc(',', o);
-		if (v[i] != GAP)
+		if (v[i] != GAP && !pts.edge[i])
 			fprintf(o, "%d", v[i]);
 	}
 	fputc('"', o);
@@ -1629,11 +1656,10 @@ static void card(FILE *o, struct sensor *s, struct view *v, int r, time_t now)
 	avg_table(o, s, v, now);
 	fputs("</div>\n", o);
 	if (bat) {
-		struct view vv;
+		struct view vv = *v;
 
-		/* voltages come hours apart, so their chart spans at least 7 days */
-		make_view(&vv, r < R7D ? R7D : r, now);
-		if (ranges[vv.r].kind != KIND_HALF)
+		/* voltages come hours apart: bins only help in the longest ranges */
+		if (ranges[r].kind != KIND_HALF)
 			vv.width = 0;
 		build_volts(s, &vv);
 		fputs("<div class=\"volt\" hidden", o);
