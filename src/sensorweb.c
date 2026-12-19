@@ -26,8 +26,10 @@
  *
  * A little inline JavaScript adds scrubbing: while the pointer is over a
  * chart, a crosshair marks the nearest point and the chart's title row
- * shows that point's values and time in place of the averages. The script
- * also reloads the page every minute.
+ * shows that point's values and time in place of the averages. Pressing the
+ * battery voltage in a card's heading switches the card between its readings
+ * and the voltage over time; the choice lasts for the browser session. The
+ * script also reloads the page every minute.
  *
  * Build:  make  (or cc -std=gnu99 -O2 -o build/sensorweb src/sensorweb.c)
  * Run:    ./sensorweb [-f readings.csv] [-a air.csv] [-c co2.csv] [-n sensors.csv]
@@ -41,7 +43,8 @@
  *    ht1scan, plus rows appended later by ht1fill for times when ht1scan
  *    missed a sensor, which are older than the rows before them, and rows
  *    from ht1fill with a seventh field, battery_v; a sensor's newest
- *    battery voltage is shown in its card heading) and
+ *    battery voltage is shown in its card heading, and all of them are kept
+ *    for its voltage chart) and
  *    air.csv (time,pm1,pm2_5,pm4,pm10,temp_c,pressure_hpa,rh_pct, as
  *    written by sps30log; only pm2_5 is plotted) are append-only. Rows may
  *    come in any time order. Each is read whole at startup; each connection then
@@ -166,26 +169,39 @@ struct kind {
 	const char *unit[MAXSER];    /* written after values */
 	const char *column[MAXSER];  /* averages-table headings */
 	int dec[MAXSER];             /* decimals shown */
+	int min_span;                /* least extent of series a's axis, in hundredths */
+	int dots;                    /* mark each reading with a dot */
 };
 
 static const struct kind kind_ht = {
 	"ht", "Temperature and relative humidity", 2, 0,
-	{ NULL, NULL }, { "°C", "%RH" }, { "Temp °C", "RH %" }, { 1, 1 },
+	{ NULL, NULL }, { "°C", "%RH" }, { "Temp °C", "RH %" }, { 1, 1 }, 0, 0,
 };
 
 static const struct kind kind_pm = {
 	"pm", "PM2.5 mass concentration", 1, 1,
-	{ "PM2.5", NULL }, { "µg/m³", NULL }, { "PM2.5 µg/m³", NULL }, { 1 },
+	{ "PM2.5", NULL }, { "µg/m³", NULL }, { "PM2.5 µg/m³", NULL }, { 1 }, 0, 0,
 };
 
 static const struct kind kind_co2 = {
 	"co2", "Temperature, relative humidity and CO2", 3, 0,
-	{ NULL, NULL, "CO₂" }, { "°C", "%RH", "ppm" }, { "Temp °C", "RH %", "CO₂ ppm" }, { 1, 1, 0 },
+	{ NULL, NULL, "CO₂" }, { "°C", "%RH", "ppm" }, { "Temp °C", "RH %", "CO₂ ppm" }, { 1, 1, 0 }, 0, 0,
+};
+
+static const struct kind kind_volt = {
+	"volt", "Battery voltage", 1, 0,
+	{ NULL }, { "V" }, { "Battery V" }, { 2 }, 10, 1,
 };
 
 static const char series_id[MAXSER] = { 'a', 'b', 'c' };
 
 struct source;
+
+/* A battery voltage reading. */
+struct volt {
+	time_t t;
+	int v;               /* hundredths of a volt */
+};
 
 struct sensor {
 	const struct kind *kind;
@@ -193,8 +209,8 @@ struct sensor {
 	time_t last_time;
 	int last_v[MAXSER];  /* newest value of each series, GAP if none */
 	int last_sp;         /* the newest reading came from readings.csv */
-	time_t volt_time;    /* newest battery voltage, if volt_time != 0 */
-	int volt;            /* hundredths of a volt */
+	struct volt *volts;  /* battery voltages in time order */
+	int nvolts, capvolts;
 	struct bin *rings[NRINGS];
 	struct raw raw[RAW_CAP];
 	int raw_head, raw_n;
@@ -396,6 +412,7 @@ static void reset_all(void)
 		for (k = 0; k < NRINGS; k++)
 			free(sensors[i]->rings[k]);
 		free(sensors[i]->half);
+		free(sensors[i]->volts);
 		free(sensors[i]);
 	}
 	nsensors = 0;
@@ -575,6 +592,25 @@ static void add_reading(struct sensor *s, time_t t, int32_t h, const int *v, tim
 		add_raw(s, t, v);
 }
 
+/* Adds a battery voltage, keeping the array in time order. */
+static void add_volt(struct sensor *s, time_t t, int volt)
+{
+	int i;
+
+	if (s->nvolts == s->capvolts) {
+		int cap = s->capvolts * 2 + 64;
+		struct volt *nv = realloc(s->volts, (size_t)cap * sizeof *nv);
+		if (!nv)
+			return;
+		s->volts = nv;
+		s->capvolts = cap;
+	}
+	for (i = s->nvolts++; i > 0 && s->volts[i - 1].t > t; i--)
+		s->volts[i] = s->volts[i - 1];
+	s->volts[i].t = t;
+	s->volts[i].v = volt;
+}
+
 /* readings.csv: time,address,name,temp_c,rh_pct,rssi[,battery_v] */
 static void ingest_ht(struct source *src, char *line, time_t now)
 {
@@ -595,10 +631,8 @@ static void ingest_ht(struct source *src, char *line, time_t now)
 	if (t >= s->last_time)
 		s->last_sp = 1;
 	add_reading(s, t, h, v, now);
-	if (n >= 7 && parse_centi(fld[6], &volt) && t >= s->volt_time) {
-		s->volt_time = t;
-		s->volt = volt;
-	}
+	if (n >= 7 && parse_centi(fld[6], &volt))
+		add_volt(s, t, volt);
 }
 
 /* air.csv: time,pm1,pm2_5,pm4,pm10,temp_c,pressure_hpa,rh_pct; one sensor */
@@ -816,6 +850,45 @@ static void build_bins(const struct sensor *s, const struct view *v)
 	}
 }
 
+/*
+ * Battery voltages in the view: single readings if v->width is 0, else the
+ * average and range of each bin that has any.
+ */
+static void build_volts(const struct sensor *s, const struct view *v)
+{
+	struct agg a;
+	long bin = -1;
+	int i;
+
+	pts.n = 0;
+	memset(&a, 0, sizeof a);
+	for (i = 0; i < s->nvolts && pts.n < MAX_POINTS - 1; i++) {
+		int val[MAXSER] = { s->volts[i].v, GAP, GAP };
+		long x = (long)(s->volts[i].t - v->start), b;
+
+		if (x < 0 || x > v->span)
+			continue;
+		if (!v->width) {
+			push(x, val, NULL);
+			continue;
+		}
+		b = x / v->width < v->n ? x / v->width : v->n - 1;
+		if (b != bin && a.n) {
+			int avg[MAXSER] = { avg_of(a.sum[0], (long)a.n), GAP, GAP };
+
+			push(bin * v->width + v->width / 2, avg, &a);
+			memset(&a, 0, sizeof a);
+		}
+		bin = b;
+		agg_add(&a, val);
+	}
+	if (a.n) {
+		int avg[MAXSER] = { avg_of(a.sum[0], (long)a.n), GAP, GAP };
+
+		push(bin * v->width + v->width / 2, avg, &a);
+	}
+}
+
 /* ---- output helpers --------------------------------------------------- */
 
 static void esc(FILE *o, const char *s)
@@ -965,7 +1038,7 @@ struct scale {
  */
 static void fit_scale(int mn, int mx, long max_iv, int min_step, struct scale *sc)
 {
-	static const int steps[] = { 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000,
+	static const int steps[] = { 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000,
 	                             100000, 200000, 500000 };
 	size_t i;
 
@@ -1030,6 +1103,16 @@ static void line_path(FILE *o, const struct view *v, const char *cls, const int 
 	fputs("\"/>", o);
 }
 
+static void dots(FILE *o, const struct view *v, const int *val, const struct scale *sc)
+{
+	int i;
+
+	for (i = 0; i < pts.n; i++)
+		if (val[i] != GAP)
+			fprintf(o, "<circle class=\"dot\" cx=\"%ld\" cy=\"%ld\" r=\"3\"/>",
+			        plot_x(v, pts.x[i]), scale_y(sc, val[i]));
+}
+
 /* Min-max band: one closed shape per run of bins that have readings. */
 static void band_path(FILE *o, const struct view *v, const char *cls, const int *lo, const int *hi,
                       const struct scale *sc)
@@ -1090,8 +1173,12 @@ static void chart(FILE *o, const struct view *v, const struct kind *kd)
 	}
 	if (kd->zero && mn[0] > 0)
 		mn[0] = 0;
+	if (mx[0] - mn[0] < kd->min_span) {
+		mn[0] -= (kd->min_span - (mx[0] - mn[0])) / 2;
+		mx[0] = mn[0] + kd->min_span;
+	}
 
-	fit_scale(mn[0], mx[0], 5, kd->dec[0] ? 10 : 100, &sc[0]);
+	fit_scale(mn[0], mx[0], 5, kd->dec[0] == 2 ? 1 : kd->dec[0] ? 10 : 100, &sc[0]);
 	k = (sc[0].y1 - sc[0].y0) / sc[0].step;
 	for (i = 1; i < ns; i++) {
 		fit_scale(mn[i], mx[i], k, kd->dec[i] ? 10 : 100, &sc[i]);
@@ -1147,6 +1234,8 @@ static void chart(FILE *o, const struct view *v, const struct kind *kd)
 		}
 	}
 	line_path(o, v, "a", pts.v[0], &sc[0]);
+	if (kd->dots && !v->width)
+		dots(o, v, pts.v[0], &sc[0]);
 	fprintf(o, "<line class=\"xh\" x1=\"0\" x2=\"0\" y1=\"%d\" y2=\"%d\" visibility=\"hidden\"/>",
 	        PT, PT + PH);
 	fputs("</svg>\n", o);
@@ -1164,6 +1253,33 @@ static void data_attr(FILE *o, const char *name, const int *v)
 			fprintf(o, "%d", v[i]);
 	}
 	fputc('"', o);
+}
+
+/* The plotted points as data attributes, from which the script scrubs. */
+static void chart_data(FILE *o, const struct view *v, const struct kind *kd)
+{
+	int j, k;
+
+	fprintf(o, " data-start=\"%ld\" data-span=\"%ld\" data-w=\"%ld\" data-x=\"",
+	        (long)v->start, v->span, v->width);
+	for (j = 0; j < pts.n; j++)
+		fprintf(o, j ? ",%ld" : "%ld", pts.x[j]);
+	fputc('"', o);
+	for (k = 0; k < kd->nseries; k++) {
+		char id[2] = { series_id[k], 0 };
+
+		data_attr(o, id, pts.v[k]);
+		fprintf(o, " data-u%c=\"", series_id[k]);
+		esc(o, kd->unit[k]);
+		fputc('"', o);
+		if (kd->name[k]) {
+			fprintf(o, " data-n%c=\"", series_id[k]);
+			esc(o, kd->name[k]);
+			fputc('"', o);
+		}
+		if (kd->dec[k] != 1)
+			fprintf(o, " data-d%c=\"%d\"", series_id[k], kd->dec[k]);
+	}
 }
 
 static void table_row(FILE *o, const char *label, const struct agg *a, const struct kind *kd)
@@ -1266,12 +1382,12 @@ static const char page_head[] =
 "<title>Sensors</title>\n<style>\n"
 ":root{color-scheme:light;--bg:#f6f6f6;--surface:#fff;--text:#191919;--text2:#666;"
 "--grid:#e6e6e6;--axis:#8a8a8a;--temp:#f47230;--rh:#257de0;--temp-text:#c2521b;--rh-text:#1b64be;"
-"--pm:#8a4fd8;--pm-text:#6d3bb5;--co2:#2a9d5c;--co2-text:#1d7a45;"
+"--pm:#8a4fd8;--pm-text:#6d3bb5;--co2:#2a9d5c;--co2-text:#1d7a45;--volt:#b8860b;--volt-text:#8a6508;"
 "--border:#e2e2e2;--sel:#191919;--seltext:#fff}\n"
 "@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111;--surface:#191919;"
 "--text:#efefef;--text2:#9c9c9c;--grid:#2c2c2c;--axis:#7a7a7a;--temp:#e76624;--rh:#338ced;"
 "--temp-text:#f08a55;--rh-text:#519ced;--pm:#a479ee;--pm-text:#b896f2;--co2:#3dbb76;"
-"--co2-text:#62d394;--border:#2a2a2a;"
+"--co2-text:#62d394;--volt:#d4a72c;--volt-text:#e0b94f;--border:#2a2a2a;"
 "--sel:#efefef;--seltext:#191919}}\n"
 "*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--text);"
 "font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}\n"
@@ -1291,7 +1407,11 @@ static const char page_head[] =
 ".card h2{font-size:16px;margin:0 0 6px;font-weight:700}\n"
 ".card h2 .cur{font-weight:600;font-variant-numeric:tabular-nums}"
 ".card h2 .at{color:var(--text2);font-weight:400;font-size:13px}\n"
-".card h2 .bat{float:right;margin-top:3px;color:var(--text2);font-weight:400;font-size:12px;font-variant-numeric:tabular-nums}\n"
+".card .volt{--ca:var(--volt);--ca-text:var(--volt-text)}.dot{fill:var(--ca)}\n"
+".card h2 .bat{float:right;margin:-3px -6px 0 4px;padding:5px 6px;border:0;border-radius:6px;background:none;"
+"color:var(--text2);font-family:inherit;font-size:12px;line-height:1.4;font-weight:400;font-variant-numeric:tabular-nums;cursor:pointer}"
+".card h2 .bat:hover{background:var(--grid)}"
+".card h2 .bat[aria-pressed=true]{color:var(--volt-text);font-weight:600;background:var(--grid)}\n"
 "svg.chart{display:block;width:100%;height:auto;touch-action:pan-y}\n"
 ".ct{fill:var(--text2);font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}"
 ".ct.m{text-anchor:middle;font-weight:400}"
@@ -1329,11 +1449,11 @@ static const char page_script[] =
 "function v(x,d){return x===null?'–':(x/100).toFixed(d)}\n"
 /* the time a point stands for: a reading's time, or its bin's interval */
 "function when(c,w,span){var a=c-w/2,b=a+w;\n"
-" if(!w)return hms(c);\n"
+" if(!w)return span>90000?wd(c)+' '+hm(c):hms(c);\n"
 " if(w<43200)return (span>90000?wd(a)+' ':'')+hm(a)+'–'+hm(b);\n"
 " if(w===43200)return wd(a+60)+' '+MON[D(a+60).getMonth()]+(D(a+60).getHours()<12?' AM':' PM');\n"
 " return dm(a+60)+' – '+dmy(b-60)}\n"
-"document.querySelectorAll('.card').forEach(function(c){\n"
+"document.querySelectorAll('.card,.volt').forEach(function(c){\n"
 " var svg=c.querySelector('svg.chart');if(!svg||!c.dataset.x)return;\n"
 " var p=function(s){return s.split(',').map(function(x){return x===''?null:+x})};\n"
 " var ds=c.dataset,X=p(ds.x),S=[],VBW=svg.viewBox.baseVal.width;\n"
@@ -1354,6 +1474,13 @@ static const char page_script[] =
 "  S.forEach(function(s){s.t.textContent=q(s.v[j],s)});mt.textContent=when(start+X[j],w,span);\n"
 " });\n"
 " svg.addEventListener('pointerleave',hide);\n"
+"});\n"
+"document.querySelectorAll('button.bat').forEach(function(b){\n"
+" var c=b.closest('.card'),key='volt:'+b.dataset.name;\n"
+" function show(on){b.setAttribute('aria-pressed',on);c.querySelector('.main').hidden=on;c.querySelector('.volt').hidden=!on}\n"
+" if(sessionStorage.getItem(key))show(true);\n"
+" b.addEventListener('click',function(){var on=b.getAttribute('aria-pressed')!=='true';show(on);\n"
+"  if(on)sessionStorage.setItem(key,'1');else sessionStorage.removeItem(key)});\n"
 "});\n"
 "setInterval(function(){if(!hover&&!document.querySelector('details[open]'))location.reload()},60000);\n"
 "})();\n</script>\n";
@@ -1464,39 +1591,25 @@ static void card(FILE *o, struct sensor *s, struct view *v, int r, time_t now)
 	long ago = (long)(now - s->last_time);
 	struct tm lt;
 	char when[32];
-	int j, k;
+	int k, bat = s->nvolts && s->last_sp;   /* a SensorPush logs here */
 
 	if (ranges[r].kind == KIND_RAW)
 		build_raw(s, v);
 	else
 		build_bins(s, v);
 
-	fprintf(o, "<section class=\"card %s\" data-start=\"%ld\" data-span=\"%ld\" data-w=\"%ld\" data-x=\"",
-	        kd->css, (long)v->start, v->span, v->width);
-	for (j = 0; j < pts.n; j++)
-		fprintf(o, j ? ",%ld" : "%ld", pts.x[j]);
-	fputc('"', o);
-	for (k = 0; k < kd->nseries; k++) {
-		char id[2] = { series_id[k], 0 };
-
-		data_attr(o, id, pts.v[k]);
-		fprintf(o, " data-u%c=\"", series_id[k]);
-		esc(o, kd->unit[k]);
-		fputc('"', o);
-		if (kd->name[k]) {
-			fprintf(o, " data-n%c=\"", series_id[k]);
-			esc(o, kd->name[k]);
-			fputc('"', o);
-		}
-		if (kd->dec[k] != 1)
-			fprintf(o, " data-d%c=\"%d\"", series_id[k], kd->dec[k]);
-	}
+	fprintf(o, "<section class=\"card %s\"", kd->css);
+	chart_data(o, v, kd);
 	fputs("><h2>", o);
-	if (s->volt_time && s->last_sp) {   /* a SensorPush voltage, shown while one logs here */
-		localtime_r(&s->volt_time, &lt);
+	if (bat) {
+		const struct volt *b = &s->volts[s->nvolts - 1];
+
+		localtime_r(&b->t, &lt);
 		strftime(when, sizeof when, "%a %b %d %H:%M", &lt);
-		fprintf(o, "<span class=\"bat\" title=\"battery voltage, read %s\">%d.%02d" NNBSP "V</span>",
-		        when, s->volt / 100, s->volt % 100);
+		fprintf(o, "<button type=\"button\" class=\"bat\" aria-pressed=\"false\" data-name=\"");
+		esc(o, s->name);
+		fprintf(o, "\" title=\"battery voltage, read %s\">%d.%02d" NNBSP "V</button>",
+		        when, b->v / 100, b->v % 100);
 	}
 	esc(o, display_name(s));
 	fputs(" <span class=\"cur\">", o);
@@ -1511,8 +1624,24 @@ static void card(FILE *o, struct sensor *s, struct view *v, int r, time_t now)
 	if (ago >= 600 && ago < 86400)
 		fprintf(o, " (%ld min ago)", ago / 60);
 	fputs("</span></h2>\n", o);
+	fputs("<div class=\"main\">\n", o);
 	chart(o, v, kd);
 	avg_table(o, s, v, now);
+	fputs("</div>\n", o);
+	if (bat) {
+		struct view vv;
+
+		/* voltages come hours apart, so their chart spans at least 7 days */
+		make_view(&vv, r < R7D ? R7D : r, now);
+		if (ranges[vv.r].kind != KIND_HALF)
+			vv.width = 0;
+		build_volts(s, &vv);
+		fputs("<div class=\"volt\" hidden", o);
+		chart_data(o, &vv, &kind_volt);
+		fputs(">\n", o);
+		chart(o, &vv, &kind_volt);
+		fputs("</div>\n", o);
+	}
 	fputs("</section>\n", o);
 }
 
