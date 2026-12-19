@@ -624,6 +624,8 @@ static void ingest_ht(struct source *src, char *line, time_t now)
 		return;
 	if (!parse_centi(fld[3], &v[0]) || !parse_centi(fld[4], &v[1]))
 		return;
+	if (v[0] < -4000)               /* below the sensors' range: not a measurement */
+		return;
 	(void)src;
 	s = get_sensor(&kind_ht, fld[2][0] ? fld[2] : fld[1]);
 	if (!s)

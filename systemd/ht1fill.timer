@@ -1,9 +1,9 @@
 [Unit]
-Description=Fill gaps in readings.csv 5 minutes after boot and every 6 hours
+Description=Read battery voltages and fill gaps in readings.csv every hour
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec=6h
+OnUnitActiveSec=1h
 
 [Install]
 WantedBy=timers.target

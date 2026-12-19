@@ -10,8 +10,9 @@ bluetoothd over D-Bus, with passive scanning.
 
 - **SensorPush HT1 and HT.w** (temperature, humidity): `ht1scan` logs their
   broadcasts; `ht1fill` recovers gaps from the history stored in the
-  sensors, reads their battery voltages, and activates a new HT.w or an HT1
-  whose battery was changed (`ht1fill -A <address>`).
+  sensors and reads their battery voltages. After a battery change a sensor
+  stays silent until it is activated; the `ht1watch` service notices and does
+  that within minutes. `ht1fill -A <address>` activates a new HT.w.
 - **SwitchBot Meter Pro CO2** (temperature, humidity, CO2): `swbscan`.
 - **Sensirion SPS30** (particulate matter) on a USB serial board: `sps30log`.
 - `sensorweb` serves the page (port 8080): a card per name, ranges from 3
@@ -25,7 +26,7 @@ Needs a C compiler and `libsystemd-dev`; bluetoothd needs
     make                 # also creates data/
     cp systemd/* ~/.config/systemd/user/
     systemctl --user daemon-reload
-    systemctl --user enable --now ht1scan swbscan sps30log sensorweb ht1fill.timer
+    systemctl --user enable --now ht1scan swbscan sps30log sensorweb ht1watch ht1fill.timer
 
 The units expect the project in `~/projects/sensors`. For the services to
 run without a login session: `loginctl enable-linger <user>`. `sps30log`

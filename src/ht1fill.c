@@ -46,11 +46,23 @@
  *
  * Build:  make  (or cc -std=gnu99 -O2 -o build/ht1fill src/ht1fill.c -lsystemd)
  * Run:    ./ht1fill [-i hci0] [-f readings.csv] [-o backfill.csv] [-d days] [-n]
+ *         ./ht1fill [-i hci0] [-f readings.csv] [-o backfill.csv] -w sensors.csv
  *         ./ht1fill [-i hci0] -A AA:BB:CC:DD:EE:FF
  *         -d: how far back to look for gaps (default 3 days)
  *         -n: only list the gaps
- *         -A: activate a new HT.w, or an HT1 after a battery change (see
- *             below), and do nothing else
+ *         -w: keep running and recover sensors after a battery change
+ *         -A: activate one sensor (see below) and do nothing else
+ *
+ * Battery changes: a sensor that loses power stops broadcasting until it is
+ * activated. With -w this program follows readings.csv, and when a sensor
+ * listed in sensors.csv has had no row for SILENT_SECS it connects and
+ * looks at the clock. A clock that is not set means the sensor lost power:
+ * it is activated, and SETTLE_SECS later its first reading and the new
+ * battery's voltage are recorded. A sensor that stays silent is tried again
+ * at intervals growing to RETRY_MAX_SECS. When every sensor is silent the
+ * fault is in the reception, and none is tried. The normal run activates
+ * any sensor it finds with an unset clock too. Only one ht1fill talks to
+ * sensors at a time: each holds an flock on readings.csv meanwhile.
  *
  * Activating a new HT.w (-A): out of the box, with its battery just put in,
  * an HT.w advertises only a status page (b[0] & 3 == 1 in its manufacturer
@@ -124,6 +136,12 @@
 #define DOWNLOAD_SECS 120           /* time allowed for one download */
 #define QUIET_SECS    10            /* a download with no packet for this long is over */
 #define TYPE_SECS     30            /* time allowed for an advertisement to tell the address type */
+#define SILENT_SECS   300           /* no row for this long: look at the sensor */
+#define RETRY_SECS    60            /* first wait before looking again; doubles each time */
+#define RETRY_MAX_SECS 600
+#define SETTLE_SECS   90            /* from activation until a first reading is stored */
+#define POLL_SECS     15            /* how often -w looks for new rows */
+#define CLOCK_SET     1000000000u   /* sensor times below this (2001) are from an unset clock */
 #define MAX_SENSORS   32
 #define MAX_GAPS      64
 
@@ -649,6 +667,10 @@ static void on_packet(struct download *d, const uint8_t *p, size_t n)
 		else
 			decode(b, &t100, &rh100);
 		k = 0;
+		if (t100 < -4000) {         /* below the sensors' range: not a measurement */
+			t -= 60L * (d->htw ? 1 : b[3] >> 2);
+			continue;
+		}
 		if (!d->have_latest) {
 			d->latest.t = t;
 			d->latest.t100 = t100;
@@ -886,20 +908,71 @@ static int write_step(const char *uuid, const uint8_t *buf, size_t n)
 	return r < 0 ? r : 1;
 }
 
-/* The activation sequence described at the top of this file. */
-static int activate(const char *addr)
+/*
+ * The activation sequence described at the top of this file, on a connected
+ * sensor whose characteristics find_chars has seen. Returns 0 or -1.
+ */
+static int activate_steps(const char *addr)
 {
 	static const uint8_t mode = 4, finish = 5, one[4] = { 1, 0, 0, 0 };
 	static const struct { const char *uuid, *label; } info[] = {
 		{ UUID_ID, "device id" }, { UUID_INTERVAL, "sample interval" },
 		{ UUID_UNKNOWN5, "ef090005" }, { UUID_BATTERY, "battery" }, { UUID_NEWEST, "clock" },
 	};
-	char dev[96], version[128], battery[128], newest[128], command[128], history[128];
 	uint8_t b[32], key[6], now_le[4];
-	long deadline = mono_secs() + CONNECT_SECS;
 	time_t now;
 	size_t i;
-	int n, r = -1, connected = 0;
+	int n, r;
+
+	n = read_bytes(UUID_VERSION, b, sizeof b);                       /* 1 */
+	say_hex("revision", b, n);
+	if (n != 7 && n != 4) {
+		say("%s: neither an HT.w nor an HT1; nothing written\n", addr);
+		return -1;
+	}
+	if (getrandom(key, sizeof key, 0) != (ssize_t)sizeof key) {      /* 2 */
+		say("getrandom: %s\n", strerror(errno));
+		return -1;
+	}
+	if ((r = write_step(UUID_KEY, key, sizeof key)) < 0)
+		goto failed;
+	if (r > 0) {
+		say_hex("ef09000d key", key, sizeof key);
+		say_hex("ef09000d answer", b, read_bytes(UUID_KEY, b, sizeof b));
+	}
+	for (i = 0; i < sizeof info / sizeof info[0]; i++)              /* 3 */
+		say_hex(info[i].label, b, read_bytes(info[i].uuid, b, sizeof b));
+	if ((r = write_step(UUID_MODE, &mode, 1)) < 0)                    /* 4 */
+		goto failed;
+	now = time(NULL);                                                 /* 5 */
+	for (i = 0; i < 4; i++)
+		now_le[i] = (uint8_t)((uint32_t)now >> 8 * i);
+	if ((r = write_step(UUID_NEWEST, now_le, 4)) < 0)
+		goto failed;
+	if ((r = write_step(UUID_TEMP, one, 4)) < 0 ||                    /* 6 */
+	    (r > 0 && read_bytes(UUID_TEMP, b, sizeof b) < 4))
+		goto failed;
+	if (r > 0)
+		say("  temperature: %.2f deg C\n", (int32_t)le32(b) / 100.0);
+	if ((r = write_step(UUID_RH, one, 4)) < 0 || (r > 0 && read_bytes(UUID_RH, b, sizeof b) < 4))
+		goto failed;
+	if (r > 0)
+		say("  humidity: %.2f %%RH\n", (int32_t)le32(b) / 100.0);
+	if ((r = write_step(UUID_FINISH, &finish, 1)) < 0)               /* 7 */
+		goto failed;
+	say("%s: activated; its readings should appear within a minute\n", addr);
+	return 0;
+failed:
+	say("%s: activation stopped: %s\n", addr, strerror(r < 0 ? -r : EIO));
+	return -1;
+}
+
+/* Connects to a sensor and activates it. */
+static int activate(const char *addr)
+{
+	char dev[96], version[128], battery[128], newest[128], command[128], history[128];
+	long deadline = mono_secs() + CONNECT_SECS;
+	int r = -1, connected = 0;
 
 	device_path(addr, dev, sizeof dev);
 	connect_error[0] = '\0';
@@ -919,50 +992,7 @@ static int activate(const char *addr)
 		usleep(500000);
 	}
 	say("%s: connected\n", addr);
-
-	n = read_bytes(UUID_VERSION, b, sizeof b);                       /* 1 */
-	say_hex("revision", b, n);
-	if (n != 7 && n != 4) {
-		say("%s: neither an HT.w nor an HT1 (revision is %d bytes); nothing written\n", addr, n);
-		goto out;
-	}
-	for (i = 0; i < (size_t)nchars; i++)
-		say("  has %.8s\n", chars[i].uuid);
-	if (getrandom(key, sizeof key, 0) != (ssize_t)sizeof key) {      /* 2 */
-		say("getrandom: %s\n", strerror(errno));
-		goto out;
-	}
-	say_hex("ef09000d key", key, sizeof key);
-	if ((r = write_step(UUID_KEY, key, sizeof key)) < 0)
-		goto failed;
-	if (r > 0)
-		say_hex("ef09000d answer", b, read_bytes(UUID_KEY, b, sizeof b));
-	for (i = 0; i < sizeof info / sizeof info[0]; i++)              /* 3 */
-		say_hex(info[i].label, b, read_bytes(info[i].uuid, b, sizeof b));
-	if ((r = write_step(UUID_MODE, &mode, 1)) < 0)                   /* 4 */
-		goto failed;
-	now = time(NULL);                                                 /* 5 */
-	for (i = 0; i < 4; i++)
-		now_le[i] = (uint8_t)((uint32_t)now >> 8 * i);
-	if ((r = write_step(UUID_NEWEST, now_le, 4)) < 0)
-		goto failed;
-	if ((r = write_step(UUID_TEMP, one, 4)) < 0 ||                    /* 6 */
-	    (r > 0 && read_bytes(UUID_TEMP, b, sizeof b) < 4))
-		goto failed;
-	if (r > 0)
-		say("  temperature: %.2f deg C\n", (int32_t)le32(b) / 100.0);
-	if ((r = write_step(UUID_RH, one, 4)) < 0 || (r > 0 && read_bytes(UUID_RH, b, sizeof b) < 4))
-		goto failed;
-	if (r > 0)
-		say("  humidity: %.2f %%RH\n", (int32_t)le32(b) / 100.0);
-	if ((r = write_step(UUID_FINISH, &finish, 1)) < 0)              /* 7 */
-		goto failed;
-	say("%s: activated; its readings should appear within a minute\n", addr);
-	r = 0;
-	goto out;
-failed:
-	say("%s: activation stopped: %s\n", addr, strerror(r < 0 ? -r : EIO));
-	r = -1;
+	r = activate_steps(addr);
 out:
 	sd_bus_call_method(bus, BLUEZ, dev, DEVICE_IFACE, "Disconnect", NULL, NULL, "");  /* 8 */
 	set_trusted(dev, 0);
@@ -1079,14 +1109,22 @@ static int write_rows(struct download *d, int millivolts)
 
 /* ---- one sensor --------------------------------------------------------- */
 
-static void visit_sensor(struct sensor *s)
+enum { VISIT_DROPPED = -2, VISIT_FAILED, VISIT_OK, VISIT_ACTIVATED };
+
+/*
+ * Connects to one sensor. One with an unset clock is activated; from any
+ * other the history and the battery voltage are recorded, unless
+ * `clock_only` is set. `quiet` leaves a failed connection out of the log.
+ * VISIT_DROPPED means the connection was lost before the download began.
+ */
+static int visit_once(struct sensor *s, int clock_only, int quiet)
 {
 	char dev[96], version[128], battery[128], newest[128], command[128], history[128];
 	sd_bus_slot *slot_hist = NULL, *slot_dev = NULL;
 	struct download d;
 	long deadline = mono_secs() + CONNECT_SECS;
 	uint32_t newest_t, adc;
-	int i, connected = 0, n, millivolts = -1;
+	int i, connected = 0, n, millivolts = -1, result = VISIT_FAILED;
 
 	memset(&d, 0, sizeof d);
 	d.s = s;
@@ -1100,8 +1138,9 @@ static void visit_sensor(struct sensor *s)
 	learn_type(dev);
 	for (;;) {
 		if (mono_secs() >= deadline) {
-			say("%s %s: could not connect and read its clock (last error: %s)\n",
-			    s->addr, s->name, connect_error);
+			if (!quiet)
+				say("%s %s: could not connect and read its clock (last error: %s)\n",
+				    s->addr, s->name, connect_error);
 			goto out;
 		}
 		if (!connected)
@@ -1114,6 +1153,16 @@ static void visit_sensor(struct sensor *s)
 			connected = 0;
 		usleep(500000);
 	}
+	if (newest_t < CLOCK_SET) {
+		say("%s %s: its clock is not set; activating it\n", s->addr, s->name);
+		if (activate_steps(s->addr) == 0)
+			result = VISIT_ACTIVATED;
+		goto out;
+	}
+	if (clock_only) {
+		result = VISIT_OK;
+		goto out;
+	}
 	d.shift = time(NULL) - 30 - (time_t)newest_t;
 	d.htw = version[0] && value_length(version) >= 7;
 	if (battery[0] && read_uint(battery, 2, &adc) >= 0)
@@ -1123,8 +1172,10 @@ static void visit_sensor(struct sensor *s)
 	                    on_history, &d);
 	sd_bus_match_signal(bus, &slot_dev, BLUEZ, dev, PROPS_IFACE, "PropertiesChanged",
 	                    on_device, &d);
-	if (start_history(s, command, history) < 0)
+	if (start_history(s, command, history) < 0) {
+		result = VISIT_DROPPED;
 		goto out;
+	}
 	d.last_packet = mono_secs();
 	deadline = mono_secs() + DOWNLOAD_SECS;
 	while (!d.done && mono_secs() < deadline && mono_secs() - d.last_packet < QUIET_SECS) {
@@ -1138,19 +1189,173 @@ static void visit_sensor(struct sensor *s)
 	n = write_rows(&d, millivolts);
 	say("%s %s: %s, battery %d mV, clock %+ld s, %d packets, %d gap rows added\n", s->addr,
 	    s->name, d.htw ? "HT.w" : "HT1", millivolts, -(long)d.shift, d.packets, n);
+	result = VISIT_OK;
 out:
 	sd_bus_slot_unref(slot_hist);
 	sd_bus_slot_unref(slot_dev);
 	sd_bus_call_method(bus, BLUEZ, dev, DEVICE_IFACE, "Disconnect", NULL, NULL, "");
 	set_trusted(dev, 0);
 	free(d.recs);
+	return result;
+}
+
+/*
+ * Visits a sensor, and once more if the connection dropped, or for its first
+ * reading if it was activated.
+ */
+static int visit_sensor(struct sensor *s, int clock_only, int quiet)
+{
+	int r = visit_once(s, clock_only, quiet);
+
+	if (r == VISIT_ACTIVATED)
+		sleep(SETTLE_SECS);
+	if (r == VISIT_ACTIVATED || r == VISIT_DROPPED)
+		visit_once(s, 0, 0);
+	return r;
+}
+
+/*
+ * Takes the lock that lets one ht1fill at a time talk to sensors, waiting
+ * for it if `wait`. Returns a descriptor to close afterwards, or -1.
+ */
+static int lock_radio(int wait)
+{
+	int fd = open(readings_path, O_RDONLY | O_CLOEXEC);
+
+	if (fd >= 0 && flock(fd, LOCK_EX | (wait ? 0 : LOCK_NB)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* ---- watching for battery changes --------------------------------------- */
+
+struct watched {
+	char addr[18];
+	time_t heard;              /* time of its newest row */
+	time_t next;               /* when to look at it again */
+	long wait;                 /* seconds between looks; 0 while it is heard */
+};
+
+static struct watched watched[MAX_SENSORS];
+static int nwatched;
+
+/* Takes in the rows added to the readings file since the last call. */
+static void follow_rows(void)
+{
+	static long offset;
+	static ino_t ino;
+	char line[512];
+	struct stat st;
+	FILE *f = fopen(readings_path, "r");
+
+	if (!f)
+		return;
+	if (fstat(fileno(f), &st) == 0 && (st.st_ino != ino || st.st_size < offset)) {
+		ino = st.st_ino;
+		offset = 0;
+	}
+	fseek(f, offset, SEEK_SET);
+	while (fgets(line, sizeof line, f)) {
+		char *addr = strchr(line, ',');
+		time_t t;
+		int i;
+
+		if (!strchr(line, '\n') && feof(f))
+			break;             /* incomplete last line: read it next time */
+		offset = ftell(f);
+		if (!addr || strlen(++addr) < 18 || addr[17] != ',' || !parse_time(line, &t))
+			continue;
+		addr[17] = '\0';
+		for (i = 0; i < nwatched && strcmp(watched[i].addr, addr) != 0; i++)
+			;
+		if (i == MAX_SENSORS)
+			continue;
+		if (i == nwatched) {
+			snprintf(watched[i].addr, sizeof watched[i].addr, "%s", addr);
+			nwatched++;
+		}
+		if (t > watched[i].heard)
+			watched[i].heard = t;
+	}
+	fclose(f);
+}
+
+/* Looks up a sensor's name in the names file (address,name lines). */
+static int current_name(const char *names_path, const char *addr, char *name, size_t size)
+{
+	char line[160];
+	FILE *f = fopen(names_path, "r");
+	int found = 0;
+
+	if (!f)
+		return 0;
+	while (!found && fgets(line, sizeof line, f)) {
+		if (strlen(line) < 19 || line[17] != ',' || strncasecmp(line, addr, 17) != 0)
+			continue;
+		line[strcspn(line, "\r\n")] = '\0';
+		snprintf(name, size, "%s", line + 18 + strspn(line + 18, " "));
+		found = 1;
+	}
+	fclose(f);
+	return found;
+}
+
+/* Runs until the bus connection fails. */
+static void watch(const char *names_path)
+{
+	static struct sensor s;
+	time_t start = time(NULL);
+
+	for (;; sleep(POLL_SECS)) {
+		time_t now;
+		int i, r, silent = 0, current = 0, fd;
+		struct watched *pick = NULL;
+		char name[sizeof s.name];
+
+		while ((r = sd_bus_process(bus, NULL)) > 0)
+			;
+		if (r < 0) {
+			say("system bus: %s\n", strerror(-r));
+			return;
+		}
+		follow_rows();
+		now = time(NULL);
+		for (i = 0; i < nwatched; i++) {
+			struct watched *w = &watched[i];
+
+			if (!current_name(names_path, w->addr, name, sizeof name))
+				continue;
+			current++;
+			if (now - (w->heard > start ? w->heard : start) < SILENT_SECS) {
+				w->wait = 0;
+				w->next = 0;
+				continue;
+			}
+			silent++;
+			if (now >= w->next && (!pick || w->next < pick->next))
+				pick = w;
+		}
+		if (!pick || (current > 1 && silent == current) || (fd = lock_radio(0)) < 0)
+			continue;
+		memset(&s, 0, sizeof s);
+		snprintf(s.addr, sizeof s.addr, "%s", pick->addr);
+		current_name(names_path, pick->addr, s.name, sizeof s.name);
+		visit_sensor(&s, 1, pick->wait != 0);
+		close(fd);
+		pick->wait = pick->wait ? pick->wait * 2 : RETRY_SECS;
+		if (pick->wait > RETRY_MAX_SECS)
+			pick->wait = RETRY_MAX_SECS;
+		pick->next = time(NULL) + pick->wait;
+	}
 }
 
 int main(int argc, char **argv)
 {
 	long days = 3;
 	time_t now = time(NULL);
-	const char *activate_addr = NULL;
+	const char *activate_addr = NULL, *watch_names = NULL;
 	int i, r, list_only = 0;
 
 	for (i = 1; i < argc; i++) {
@@ -1162,22 +1367,30 @@ int main(int argc, char **argv)
 			days = atol(argv[++i]);
 		} else if (strcmp(argv[i], "-n") == 0) {
 			list_only = 1;
+		} else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) {
+			watch_names = argv[++i];
 		} else if (strcmp(argv[i], "-A") == 0 && i + 1 < argc && strlen(argv[i + 1]) == 17) {
 			activate_addr = argv[++i];
 		} else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
 			snprintf(adapter_path, sizeof adapter_path, "/org/bluez/%s", argv[++i]);
 		} else {
 			fprintf(stderr, "usage: %s [-i hci0] [-f readings.csv] [-o backfill.csv] [-d days] [-n]\n"
-			        "       %s [-i hci0] -A AA:BB:CC:DD:EE:FF\n", argv[0], argv[0]);
+			        "       %s [-i hci0] [-f readings.csv] [-o backfill.csv] -w sensors.csv\n"
+			        "       %s [-i hci0] -A AA:BB:CC:DD:EE:FF\n", argv[0], argv[0], argv[0]);
 			return 2;
 		}
 	}
-	if (activate_addr) {
+	if (activate_addr || watch_names) {
 		r = sd_bus_open_system(&bus);
 		if (r < 0) {
 			say("system bus: %s\n", strerror(-r));
 			return 1;
 		}
+		if (watch_names) {
+			watch(watch_names);
+			return 1;
+		}
+		lock_radio(1);
 		return activate(activate_addr) < 0;
 	}
 	if (read_rows(readings_path, now - days * 86400) < 0) {
@@ -1201,8 +1414,9 @@ int main(int argc, char **argv)
 		say("system bus: %s\n", strerror(-r));
 		return 1;
 	}
+	lock_radio(1);
 	for (i = 0; i < nsensors; i++)
-		visit_sensor(&sensors[i]);
+		visit_sensor(&sensors[i], 0, 0);
 	sd_bus_flush_close_unref(bus);
 	return 0;
 }

@@ -238,6 +238,8 @@ static int ht1_decode(const uint8_t b[4], int *t100, int *rh100)
 	h = b[0] | (long)(b[1] & 0x0F) << 8;
 	t = b[1] >> 4 | (long)b[2] << 4 | (long)(b[3] & 0x03) << 12;
 	*t100 = (int)((17572L * t + 8192) / 16384) - 4685;
+	if (*t100 < -4000)          /* below the sensor's range: sent while it has no measurement */
+		return 0;
 	rh = (int)((12500L * h + 2048) / 4096) - 600;
 	*rh100 = rh < 0 ? 0 : rh > 10000 ? 10000 : rh;
 	return 1;

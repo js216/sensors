@@ -1,0 +1,23 @@
+[Unit]
+Description=Restart SensorPush sensors after a battery change
+
+[Service]
+WorkingDirectory=%h/projects/sensors/data
+ExecStart=%h/projects/sensors/build/ht1fill -f readings.csv -w sensors.csv
+StandardError=append:%h/projects/sensors/data/ht1fill.log
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/projects/sensors/data
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+SystemCallFilter=@system-service
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
