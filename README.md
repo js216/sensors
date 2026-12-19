@@ -10,8 +10,8 @@ bluetoothd over D-Bus, with passive scanning.
 
 - **SensorPush HT1 and HT.w** (temperature, humidity): `ht1scan` logs their
   broadcasts; `ht1fill` recovers gaps from the history stored in the
-  sensors, reads their battery voltages, and activates a new HT.w
-  (`ht1fill -A <address>`).
+  sensors, reads their battery voltages, and activates a new HT.w or an HT1
+  whose battery was changed (`ht1fill -A <address>`).
 - **SwitchBot Meter Pro CO2** (temperature, humidity, CO2): `swbscan`.
 - **Sensirion SPS30** (particulate matter) on a USB serial board: `sps30log`.
 - `sensorweb` serves the page (port 8080): a card per name, ranges from 3

@@ -49,7 +49,8 @@
  *         ./ht1fill [-i hci0] -A AA:BB:CC:DD:EE:FF
  *         -d: how far back to look for gaps (default 3 days)
  *         -n: only list the gaps
- *         -A: activate a new HT.w (see below) and do nothing else
+ *         -A: activate a new HT.w, or an HT1 after a battery change (see
+ *             below), and do nothing else
  *
  * Activating a new HT.w (-A): out of the box, with its battery just put in,
  * an HT.w advertises only a status page (b[0] & 3 == 1 in its manufacturer
@@ -74,8 +75,12 @@
  *      write ef090081  01 00 00 00, then read: int32 LE %RH x 100
  *   7. write ef09000c  05
  *   8. disconnect
+ * An HT1 that has lost power (a battery change) is in the same state: it
+ * accepts connections, but its clock reads 0, its history is empty and it
+ * broadcasts no readings. It has none of ef09000d, ef090080, ef090081 and
+ * ef09000c, so steps 2, 6 and 7 are skipped; steps 4 and 5 start it.
  * Which of steps 2, 4, 5 and 7 switches the readings on is not known, so
- * the whole sequence is replayed. Deleting the sensor in the app sends it
+ * every step the sensor has is replayed. Deleting the sensor in the app sends it
  * nothing, and it keeps broadcasting.
  *
  * The rows go to the backfill file (-o), never to readings.csv: ht1scan,
@@ -788,7 +793,7 @@ static int start_history(const struct sensor *s, const char *command, const char
 	return r;
 }
 
-/* ---- activating an HT.w ------------------------------------------------ */
+/* ---- activating a sensor ----------------------------------------------- */
 
 /* Path of the characteristic with `uuid` among those find_chars saw, or NULL. */
 static const char *char_path(const char *uuid)
@@ -864,6 +869,23 @@ static uint32_t le32(const uint8_t *b)
 	return b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
 }
 
+/*
+ * Writes one step of the activation: 1 if written, 0 if the sensor has no
+ * such characteristic, else a negative errno.
+ */
+static int write_step(const char *uuid, const uint8_t *buf, size_t n)
+{
+	int r;
+
+	if (!char_path(uuid)) {
+		say("  no %.8s: step skipped\n", uuid);
+		return 0;
+	}
+	r = write_bytes(uuid, buf, n);
+	say("  %.8s: %s\n", uuid, r < 0 ? strerror(-r) : "written");
+	return r < 0 ? r : 1;
+}
+
 /* The activation sequence described at the top of this file. */
 static int activate(const char *addr)
 {
@@ -900,35 +922,40 @@ static int activate(const char *addr)
 
 	n = read_bytes(UUID_VERSION, b, sizeof b);                       /* 1 */
 	say_hex("revision", b, n);
-	if (n != 7) {
-		say("%s: not an HT.w (revision is %d bytes); nothing written\n", addr, n);
+	if (n != 7 && n != 4) {
+		say("%s: neither an HT.w nor an HT1 (revision is %d bytes); nothing written\n", addr, n);
 		goto out;
 	}
+	for (i = 0; i < (size_t)nchars; i++)
+		say("  has %.8s\n", chars[i].uuid);
 	if (getrandom(key, sizeof key, 0) != (ssize_t)sizeof key) {      /* 2 */
 		say("getrandom: %s\n", strerror(errno));
 		goto out;
 	}
-	say_hex("ef09000d written", key, sizeof key);
-	if ((r = write_bytes(UUID_KEY, key, sizeof key)) < 0)
+	say_hex("ef09000d key", key, sizeof key);
+	if ((r = write_step(UUID_KEY, key, sizeof key)) < 0)
 		goto failed;
-	say_hex("ef09000d answer", b, read_bytes(UUID_KEY, b, sizeof b));
+	if (r > 0)
+		say_hex("ef09000d answer", b, read_bytes(UUID_KEY, b, sizeof b));
 	for (i = 0; i < sizeof info / sizeof info[0]; i++)              /* 3 */
 		say_hex(info[i].label, b, read_bytes(info[i].uuid, b, sizeof b));
-	if ((r = write_bytes(UUID_MODE, &mode, 1)) < 0)                   /* 4 */
+	if ((r = write_step(UUID_MODE, &mode, 1)) < 0)                   /* 4 */
 		goto failed;
 	now = time(NULL);                                                 /* 5 */
 	for (i = 0; i < 4; i++)
 		now_le[i] = (uint8_t)((uint32_t)now >> 8 * i);
-	if ((r = write_bytes(UUID_NEWEST, now_le, 4)) < 0)
+	if ((r = write_step(UUID_NEWEST, now_le, 4)) < 0)
 		goto failed;
-	if ((r = write_bytes(UUID_TEMP, one, 4)) < 0 ||                   /* 6 */
-	    (n = read_bytes(UUID_TEMP, b, sizeof b)) < 4)
+	if ((r = write_step(UUID_TEMP, one, 4)) < 0 ||                    /* 6 */
+	    (r > 0 && read_bytes(UUID_TEMP, b, sizeof b) < 4))
 		goto failed;
-	say("  temperature: %.2f deg C\n", (int32_t)le32(b) / 100.0);
-	if ((r = write_bytes(UUID_RH, one, 4)) < 0 || (n = read_bytes(UUID_RH, b, sizeof b)) < 4)
+	if (r > 0)
+		say("  temperature: %.2f deg C\n", (int32_t)le32(b) / 100.0);
+	if ((r = write_step(UUID_RH, one, 4)) < 0 || (r > 0 && read_bytes(UUID_RH, b, sizeof b) < 4))
 		goto failed;
-	say("  humidity: %.2f %%RH\n", (int32_t)le32(b) / 100.0);
-	if ((r = write_bytes(UUID_FINISH, &finish, 1)) < 0)              /* 7 */
+	if (r > 0)
+		say("  humidity: %.2f %%RH\n", (int32_t)le32(b) / 100.0);
+	if ((r = write_step(UUID_FINISH, &finish, 1)) < 0)              /* 7 */
 		goto failed;
 	say("%s: activated; its readings should appear within a minute\n", addr);
 	r = 0;
